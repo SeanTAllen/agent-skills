@@ -5,7 +5,7 @@ description: Load when choosing or connecting to one of Sean's development machi
 
 # Local development environments
 
-CPU counts, RAM, and filesystem totals come from the physical machine’s OS. The Warren slots share the listed capacity. Per-guest limits are unverified.
+CPU counts, RAM, and filesystem totals come from the physical machine’s OS.
 
 | SSH alias | SSH account | Physical machine | Environment | CPU | RAM (GiB) | Filesystem total |
 | --- | --- | --- | --- | --- | ---: | ---: |
@@ -14,6 +14,3 @@ CPU counts, RAM, and filesystem totals come from the physical machine’s OS. Th
 | `pony-windows` | `sean` | `pony-windows` | Windows 11 on x86 | Intel Core i7-12700H, 14 cores / 20 threads | 31.7 | 934 GiB (`C:`) |
 | `pony-rpi4-64` | `pi` | `pony-rpi4-64` | 64-bit ARM Raspberry Pi running Debian Linux | Cortex-A72, 4 cores / 4 threads | 7.6 | 29 GiB (`/`) |
 | `pony-rpi4-32` | `pi` | `pony-rpi4-32` | 32-bit ARM Raspberry Pi running Debian Linux | Cortex-A72, 4 cores / 4 threads | 7.7 | 29 GiB (`/`) |
-| `pony-warren-ubuntu-26` | `pony` | `pony-warren` | Ubuntu 26.04 on x86-64 | Intel Core i5-8259U, 4 cores / 8 threads | 31.2 | 465 GiB (Incus backing filesystem) |
-| `pony-warren-alpine-3-24` | `pony` | `pony-warren` | Alpine 3.24 on x86-64 | Intel Core i5-8259U, 4 cores / 8 threads | 31.2 | 465 GiB (Incus backing filesystem) |
-| `pony-warren-fedora-45` | `pony` | `pony-warren` | Fedora 45 on x86-64 | Intel Core i5-8259U, 4 cores / 8 threads | 31.2 | 465 GiB (Incus backing filesystem) |
