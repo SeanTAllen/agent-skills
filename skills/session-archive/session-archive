@@ -21,7 +21,6 @@ from native import ArchiveError
 
 CHUNK = 8 * 1024 * 1024
 MANIFEST_LIMIT = 32 * 1024 * 1024
-PREFIX = 'refs/heads/sessions/'
 TOOLS = ('claude', 'codex', 'agy')
 # The CLI can still be writing the current turn when a save starts from inside the session.
 CAPTURE_WAITS = (0.5, 1.0)
@@ -36,14 +35,14 @@ class SessionChanged(ArchiveError):
 CAPTURE_ERRORS = (ArchiveError, OSError, ValueError, sqlite3.Error, subprocess.SubprocessError)
 
 
-def run(args, **kwargs):
+def run(args, stdout=subprocess.PIPE, **kwargs):
     env = os.environ.copy()
     if args[0] == 'git':
         for key in ('GIT_DIR', 'GIT_COMMON_DIR', 'GIT_WORK_TREE', 'GIT_IMPLICIT_WORK_TREE', 'GIT_INDEX_FILE',
                     'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_PREFIX', 'GIT_GRAFT_FILE',
                     'GIT_REPLACE_REF_BASE', 'GIT_SHALLOW_FILE', 'GIT_NAMESPACE', 'GIT_CONFIG', 'GIT_NO_LAZY_FETCH'):
             env.pop(key, None)
-    return subprocess.run(args, check=True, stdout=subprocess.PIPE, env=env, **kwargs).stdout
+    return subprocess.run(args, check=True, stdout=stdout, env=env, **kwargs).stdout
 
 
 def git_init(path):
@@ -92,16 +91,150 @@ def archive_remote(repo):
     return identity
 
 
-def refs(remote, repo=None):
-    command = ['ls-remote', '--refs', '--', remote, PREFIX + '*']
-    listing = (git(repo, *command) if repo else run(['git', *command])).decode()
-    result = {}
-    for line in listing.splitlines():
-        commit, ref = line.split('\t')
-        fields = ref.removeprefix(PREFIX).split('/')
-        if len(fields) == 2 and fields[0] in TOOLS:
-            result[fields[0], native.session_id(fields[1])] = commit
-    return result
+MAIN = 'refs/heads/main'
+BATCH_SIZE = 64
+Session = collections.namedtuple('Session', 'tree revision')
+Archive = collections.namedtuple('Archive', 'head sessions')
+
+
+def main_tip(repo):
+    line = git(repo, 'ls-remote', '--refs', '--', 'archive', MAIN)
+    for row in line.splitlines():
+        oid, ref = row.split(b'\t')
+        if ref == MAIN.encode():
+            return oid.decode()
+    return None
+
+
+def check_tip(repo, head):
+    if main_tip(repo) != head:
+        raise ArchiveError("The remote archive changed during the operation. Retry.")
+
+
+def fetch(repo, objects, *options):
+    # Fetch by object ID. A tracking ref for main makes Git skip the later request for missing blobs.
+    for start in range(0, len(objects), BATCH_SIZE):
+        git(repo, 'fetch', '--quiet', '--no-tags', '--filter=blob:none', *options, '--', 'archive',
+            *objects[start:start + BATCH_SIZE])
+
+
+def entries(repo, *args):
+    # Preserve filenames byte for byte, including tabs and newlines in unrelated entries on main.
+    for entry in git(repo, 'ls-tree', '-z', *args).split(b'\0'):
+        if entry:
+            info, name = entry.split(b'\t', 1)
+            yield name, info
+
+
+def make_tree(repo, files):
+    data = b''.join(info + b'\t' + name + b'\0' for name, info in files.items())
+    return git(repo, 'mktree', '-z', '--missing', input=data).decode().strip()
+
+
+def object_id(info):
+    return info.split()[-1].decode()
+
+
+def session_entries(repo, head):
+    # Keep the recursive listing off the Python heap. Git quotes tabs and newlines in this mode.
+    with tempfile.TemporaryFile() as listing:
+        git(repo, 'ls-tree', '-rt', head, '--', 'sessions', stdout=listing)
+        listing.seek(0)
+        for line in listing:
+            info, name = line.rstrip(b'\n').split(b'\t', 1)
+            yield name, info
+
+
+def inventory(repo):
+    head = main_tip(repo)
+    sessions = {}
+    if not head:
+        return Archive(None, sessions)
+    # Git before 2.27 needs these settings before it accepts a filter.
+    for key, value in (('core.repositoryformatversion', '1'), ('extensions.partialClone', 'archive'),
+                       ('remote.archive.promisor', 'true')):
+        git(repo, 'config', key, value)
+    fetch(repo, [head], '--depth=1')
+    owners = set()
+    trees = {}
+    revisions = {}
+    manifests = set()
+    for name, info in session_entries(repo, head):
+        parts = name.split(b'/')
+        if len(parts) <= 3 and not info.startswith(b'040000 tree '):
+            raise ArchiveError("Expected a directory in the sessions tree on main.")
+        if len(parts) < 3:
+            continue
+        tool, uid = parts[1].decode(), native.session_id(parts[2].decode())
+        if tool not in TOOLS:
+            raise ArchiveError(f"Unknown CLI in the archive for {uid}.")
+        if len(parts) == 3:
+            if uid in owners:
+                raise ArchiveError("The archive already contains this ID under another CLI.")
+            owners.add(uid)
+            trees[tool, uid] = object_id(info)
+            continue
+        if len(parts) != 4 or not info.startswith(b'100644 blob '):
+            raise ArchiveError(f"Invalid file in the archive for {uid}.")
+        filename = parts[3]
+        if filename == b'manifest.json':
+            manifests.add(uid)
+        elif match := re.fullmatch(rb'\.revision-([0-9a-f]{40}|[0-9a-f]{64})', filename):
+            if uid in revisions:
+                raise ArchiveError(f"Multiple revisions in the archive for {uid}.")
+            revisions[uid] = match[1].decode()
+        elif not re.fullmatch(rb'[0-9a-f]{64}', filename):
+            raise ArchiveError(f"Unexpected file in the archive for {uid}.")
+    for (tool, uid), tree in trees.items():
+        if uid not in manifests or uid not in revisions:
+            raise ArchiveError(f"Incomplete archive entry for {uid}.")
+        sessions[tool, uid] = Session(tree, revisions[uid])
+    return Archive(head, sessions)
+
+
+def session_tree(repo, files, revision):
+    # List reads only the filename. Save and restore check the marker before trusting a receipt.
+    marker = b'.revision-' + revision.encode()
+    payload = make_tree(repo, files)
+    return make_tree(repo, {**files, marker: b'100644 blob ' + put_object(repo, payload.encode()).encode()})
+
+
+def session_files(repo, session):
+    files = dict(entries(repo, session.tree))
+    marker = files.pop(b'.revision-' + session.revision.encode())
+    payload = make_tree(repo, files)
+    if object_id(marker) != put_object(repo, payload.encode()):
+        raise ArchiveError("The archived session does not match its revision. Check the changes on main.")
+    return files
+
+
+def replace_session(repo, head, tool, uid, tree):
+    def replace(parent, path):
+        files = dict(entries(repo, parent)) if parent else {}
+        name = path[0].encode()
+        old = object_id(files[name]) if name in files else None
+        child = replace(old, path[1:]) if len(path) > 1 else tree
+        files[name] = b'040000 tree ' + child.encode()
+        return make_tree(repo, files)
+
+    return replace(head, ('sessions', tool, uid))
+
+
+def commit_tree(repo, tree, parents, message):
+    flags = [arg for parent in parents if parent for arg in ('-p', parent)]
+    return git(repo, '-c', 'user.name=Session Archive', '-c', 'user.email=session-archive@localhost',
+               'commit-tree', tree, *flags, '-m', message).decode().strip()
+
+
+def push(repo, head, commit, claim=None):
+    leases = [f'--force-with-lease={MAIN}:{head or ""}']
+    updates = [commit + ':' + MAIN]
+    if claim:
+        owner = 'refs/tags/session-archive-owner/' + claim
+        leases.append('--force-with-lease=' + owner + ':')
+        updates.append(commit + ':' + owner)
+    # With a thin pack, Git would download the prior manifest to use it as a delta base.
+    git(repo, 'push', '--atomic', '--quiet', '--no-thin', *leases, '--', 'archive', *updates)
 
 
 def state_root():
@@ -325,8 +458,8 @@ def acquire_profile_lock(lock):
 
 
 # A receipt lists the revisions whose data this machine holds: the revision it last saved or
-# restored and, while a save's push is unconfirmed, the commit that save created. If the push lands
-# but the save stops before it rewrites the receipt, that commit lets the next save continue.
+# restored and, while a save's push is unconfirmed, the proposed revision. If the push lands
+# but the save stops before it rewrites the receipt, that revision lets the next save continue.
 def read_receipt(path):
     try:
         return frozenset(path.read_text().split())
@@ -481,12 +614,13 @@ def stable_snapshot(repo, scratch, tool, home, args):
             time.sleep(wait)
 
 
-def save(remote, repo, scratch, args, available):
+def save(remote, repo, scratch, args):
     uid = args.session
     tool, home, _ = native.locate(uid)
     if args.as_copy and tool != 'codex':
         raise ArchiveError(f"--as-copy supports only Codex sessions, and {uid} is from {TOOL_NAMES[tool]}.")
     with profile_lock(home):
+        available = inventory(repo)
         if args.as_copy:
             save_copy(remote, repo, scratch, args, available, home)
         else:
@@ -499,7 +633,7 @@ def save_copy(remote, repo, scratch, args, available, home):
     uid = args.session
     refuse_inside_copy('codex', home, uid)
     refuse_fork_source('codex', home, uid)
-    unsaved = [copy for copy in read_save_copies(home, uid) if ('codex', copy) not in available]
+    unsaved = [copy for copy in read_save_copies(home, uid) if ('codex', copy) not in available.sessions]
     if unsaved:
         raise ArchiveError(unsaved_copies_advice(uid, unsaved, lambda copy: save_command(copy, args)))
     tree = stable_snapshot(repo, scratch, 'codex', home, args)
@@ -607,36 +741,29 @@ def save_locked(remote, repo, scratch, args, available, tool, home):
     uid = args.session
     refuse_inside_copy(tool, home, uid)
     refuse_fork_source(tool, home, uid)
-    if any(i == uid and t != tool for t, i in available):
+    if any(i == uid and t != tool for t, i in available.sessions):
         raise ArchiveError("The archive already contains this ID under another CLI.")
-    prior = available.get((tool, uid))
-    ref = PREFIX + tool + '/' + uid
+    previous = available.sessions.get((tool, uid))
     receipt = receipt_path(remote, tool, uid)
     tree = stable_snapshot(repo, scratch, tool, home, args)
-    parents = []
-    if prior:
-        # Git fetches a missing blob, such as the manifest or the archived transcript, when save reads
-        # it. Git before 2.27 accepts a filter only with these settings already in place.
-        for key, value in (('core.repositoryformatversion', '1'), ('extensions.partialClone', 'archive'),
-                           ('remote.archive.promisor', 'true')):
-            git(repo, 'config', key, value)
-        git(repo, 'fetch', '--quiet', '--depth=1', '--filter=blob:none', '--', 'archive', ref)
-        fetched = git(repo, 'rev-parse', 'FETCH_HEAD').decode().strip()
-        if fetched != prior:
-            raise ArchiveError("The remote archive changed during save. Retry.")
-        if git(repo, 'rev-parse', prior + '^{tree}').decode().strip() == tree:
+    check_tip(repo, available.head)
+    files = dict(entries(repo, tree))
+    prior = previous.revision if previous else None
+    if previous:
+        archived = session_files(repo, previous)
+        if files == archived:
             write_receipt(receipt, {prior})
             print(f"Already saved {tool} {uid} at {prior}.")
             return
         if prior not in read_receipt(receipt) and not (
-                tool == 'claude' and descends(home, uid, archived_transcript(repo, scratch, uid))):
+                tool == 'claude' and continues_snapshot(repo, scratch, uid, tree, previous.tree)):
             hint = ("To continue from the archived revision, restore it. Restore moves this machine's version of "
                     "the session to a backup, including work that is not in the archive." if tool == 'claude' else
                     f"Save cannot add this machine's changes to {uid} in the archive. To continue from the archived "
                     f"revision, restore it into a fresh profile. {restore_hint(tool, uid)}")
             if tool == 'codex':
                 copies = read_save_copies(home, uid)
-                unsaved = [copy for copy in copies if ('codex', copy) not in available]
+                unsaved = [copy for copy in copies if ('codex', copy) not in available.sessions]
                 if unsaved:
                     hint += ' ' + unsaved_copies_advice(uid, unsaved, lambda copy: f'save {copy}')
                 elif copies:
@@ -648,44 +775,39 @@ def save_locked(remote, repo, scratch, args, available, tool, home):
                              f"save {uid} --as-copy. It saves this machine's version as a new session.")
             raise ArchiveError(f"The latest archived revision of {uid} is one that this machine did not save or "
                                f"restore. Save did not change the archive. {hint}")
-        parents = ['-p', prior]
-    commit = git(repo, '-c', 'user.name=Session Archive', '-c', 'user.email=session-archive@localhost',
-                 'commit-tree', tree, *parents, '-m', f'Save {tool} {uid}').decode().strip()
+    # Include the prior revision so that reverting a change cannot make a stale receipt current.
+    revision = hashlib.sha256(as_json([prior, tree])).hexdigest()
+    updated = session_tree(repo, files, revision)
+    root = replace_session(repo, available.head, tool, uid, updated)
+    commit = commit_tree(repo, root, [available.head], f'Save {tool} {uid}')
     try:
-        write_receipt(receipt, {prior, commit} if prior else {commit})
+        write_receipt(receipt, {prior, revision} if prior else {revision})
     except OSError as exc:
-        raise ArchiveError(f"Save could not record revision {commit} on this machine: {exc}. "
+        raise ArchiveError(f"Save could not record revision {revision} on this machine: {exc}. "
                            "Save did not change the archive.") from exc
-    leases = [f'--force-with-lease={ref}:{prior or ""}']
-    updates = [commit + ':' + ref]
-    if not prior:
-        owner = 'refs/tags/session-archive-owner/' + uid
-        leases.append('--force-with-lease=' + owner + ':')
-        updates.append(commit + ':' + owner)
-    # With a thin pack, Git would download the prior manifest to use it as a delta base.
-    git(repo, 'push', '--atomic', '--quiet', '--no-thin', *leases, '--', 'archive', *updates)
+    push(repo, available.head, commit, None if prior else uid)
     try:
-        write_receipt(receipt, {commit})
+        write_receipt(receipt, {revision})
     except OSError as exc:
-        raise ArchiveError(f"Saved {tool} {uid} at {commit}. Save could not record this revision on this machine: "
+        raise ArchiveError(f"Saved {tool} {uid} at {revision}. Save could not record this revision on this machine: "
                            f"{exc}.") from exc
-    print(f"Saved {tool} {uid} at {commit}.")
+    print(f"Saved {tool} {uid} at {revision}.")
 
 
-def descends(home, uid, archived):
-    # A Claude Code transcript only grows, and Claude Code appends to it whenever it changes the
-    # session's other files. So a local transcript that starts with the archived transcript and is
-    # longer descends from the archived revision, whatever the receipt says.
-    return archived is not None and any(continues(path, archived) for path in native.root_files('claude', home, uid))
+def continues_snapshot(repo, scratch, uid, tree, previous):
+    # A live transcript can grow after capture. Only the captured bytes establish lineage for this save.
+    archived = archived_transcript(repo, scratch, uid, previous)
+    captured = archived_transcript(repo, scratch, uid, tree)
+    return archived is not None and captured is not None and continues(captured, archived)
 
 
-def archived_transcript(repo, scratch, uid):
-    manifest, _ = read_manifest(repo, 'claude', uid)
+def archived_transcript(repo, scratch, uid, tree):
+    manifest, _ = read_manifest(repo, 'claude', uid, tree)
     parts = manifest['files'].get(native.claude_transcript_name(manifest['project'], uid))
     if parts is None:
         return None
     path = Path(tempfile.mkdtemp(dir=scratch)) / 'transcript'
-    stage(repo, path, parts)
+    stage(repo, path, parts, tree)
     return path
 
 
@@ -700,17 +822,17 @@ def continues(local, archived):
     return True
 
 
-def blob(repo, name, maximum, rev='FETCH_HEAD'):
+def blob(repo, name, maximum, rev):
     spec = rev + ':' + name
     if int(git(repo, 'cat-file', '-s', spec)) > maximum:
         raise ArchiveError("Archive object exceeds its size limit.")
     return git(repo, 'cat-file', 'blob', spec)
 
 
-def read_manifest(repo, tool, uid, rev='FETCH_HEAD'):
+def read_manifest(repo, tool, uid, rev):
     m = json.loads(blob(repo, 'manifest.json', MANIFEST_LIMIT, rev))
     if (m['format'], m['tool'], m['id']) != (1, tool, uid):
-        raise ArchiveError("The archive manifest does not match its ref.")
+        raise ArchiveError("The archive manifest does not match the selected session.")
     members = set(native.session_id(i) for i in m['members'])
     if uid not in members or not isinstance(m['files'], dict):
         raise ArchiveError("Incomplete archive manifest.")
@@ -722,7 +844,7 @@ def read_manifest(repo, tool, uid, rev='FETCH_HEAD'):
     return m, members
 
 
-def stage(repo, path, parts, rev='FETCH_HEAD'):
+def stage(repo, path, parts, rev):
     with path.open('xb') as stream:
         for digest in parts:
             if not re.fullmatch('[0-9a-f]{64}', digest):
@@ -733,7 +855,7 @@ def stage(repo, path, parts, rev='FETCH_HEAD'):
             stream.write(data)
 
 
-def extract(repo, scratch, tool, uid, rev='FETCH_HEAD'):
+def extract(repo, scratch, tool, uid, rev):
     m, members = read_manifest(repo, tool, uid, rev)
     scratch = Path(tempfile.mkdtemp(dir=scratch))
     roots = set()
@@ -873,7 +995,7 @@ def restore_hint(tool, uid):
 
 
 def restore(remote, repo, scratch, uid, available, as_copy):
-    tools = [tool for tool, member in available if member == uid]
+    tools = [tool for tool, member in available.sessions if member == uid]
     if len(tools) != 1:
         raise ArchiveError(f"Found {len(tools)} archived sessions for {uid}. Expected exactly one.")
     tool = tools[0]
@@ -881,12 +1003,14 @@ def restore(remote, repo, scratch, uid, available, as_copy):
         raise ArchiveError(f"--as-copy supports only Codex sessions, and {uid} is from {TOOL_NAMES[tool]}.")
     home = native.homes()[tool]
     with profile_lock(home):
-        git(repo, 'fetch', '--quiet', '--depth=1', '--', 'archive', PREFIX + tool + '/' + uid)
-        commit = git(repo, 'rev-parse', 'FETCH_HEAD').decode().strip()
-        manifest, staged = extract(repo, scratch, tool, uid)
+        check_tip(repo, available.head)
+        session = available.sessions[tool, uid]
+        revision = session.revision
+        fetch(repo, [object_id(info) for info in session_files(repo, session).values()])
+        manifest, staged = extract(repo, scratch, tool, uid, session.tree)
         native.resume_command(tool, uid, manifest['model'], manifest['effort'], os.name == 'nt')
         if as_copy:
-            restore_copy(tool, uid, home, manifest, staged, scratch, commit)
+            restore_copy(tool, uid, home, manifest, staged, scratch, revision)
             return
         if manifest.get('copied_from'):
             # Write the .copy-of files before the install, so that an installed session always has its link. They
@@ -897,13 +1021,13 @@ def restore(remote, repo, scratch, uid, available, as_copy):
                 raise ArchiveError(f"Restore could not record on this machine that {uid} comes from a copy: {exc}. "
                                    "Restore did not install anything.") from exc
         receipt = receipt_path(remote, tool, uid)
-        install_snapshot(tool, uid, home, manifest, staged, scratch, commit, read_receipt(receipt))
+        install_snapshot(tool, uid, home, manifest, staged, scratch, revision, read_receipt(receipt))
         try:
-            write_receipt(receipt, {commit})
+            write_receipt(receipt, {revision})
         except OSError as exc:
-            raise ArchiveError(f"Restored {tool} {uid} at {commit}. Restore could not record this revision on this "
+            raise ArchiveError(f"Restored {tool} {uid} at {revision}. Restore could not record this revision on this "
                                f"machine: {exc}. Run restore again before you resume the session.") from exc
-    print(f"Restored {tool} {uid} at {commit}. Source CLI: {manifest['version']!r}")
+    print(f"Restored {tool} {uid} at {revision}. Source CLI: {manifest['version']!r}")
     print_resume(tool, manifest)
 
 
@@ -927,9 +1051,9 @@ def print_resume(tool, manifest, prompt=None, cwd_label='Source working director
     print(shell_command(args + ([prompt] if prompt else []), os.name == 'nt'))
 
 
-def restore_copy(tool, uid, home, manifest, staged, scratch, commit):
+def restore_copy(tool, uid, home, manifest, staged, scratch, revision):
     copy_manifest, copy_files, new = install_copy(tool, uid, home, manifest, staged, scratch, COPY_MODES['restore'])
-    print(f"Restored {tool} {uid} at {commit} as a new session {new}. Source CLI: {manifest['version']!r}")
+    print(f"Restored {tool} {uid} at {revision} as a new session {new}. Source CLI: {manifest['version']!r}")
     print_copy_advice(tool, uid, copy_manifest, copy_files, COPY_MODES['restore'])
 
 
@@ -1099,7 +1223,7 @@ def install_snapshot(tool, uid, home, manifest, staged, scratch, revision, held)
             if len(transcripts) > 1:
                 raise ArchiveError(f"This machine has more than one transcript of session {uid}: "
                                    f"{', '.join(map(str, transcripts))}. Restore into a fresh profile. {FRESH_PROFILE[tool]}")
-            if transcripts and (revision in held or descends(home, uid, archived)):
+            if transcripts and (revision in held or archived is not None and continues(transcripts[0], archived)):
                 raise ArchiveError(f"This machine changed session {uid} after revision {revision[:12]}. "
                                    f"Save it instead, or restore into a fresh profile. {FRESH_PROFILE[tool]}")
             if os.environ.get('CLAUDE_CODE_SESSION_ID', '').strip().lower() == uid:
@@ -1255,13 +1379,13 @@ def main():
         repo = scratch / 'git'
         git_init(repo)
         remote = archive_remote(repo)
-        available = refs('archive', repo)
-        if args.action == 'list':
-            for (tool, uid), commit in sorted(available.items()):
-                print(uid, tool, commit[:12], sep='\t')
-            return
         if args.action == 'save':
-            save(remote, repo, scratch, args, available)
+            save(remote, repo, scratch, args)
+            return
+        available = inventory(repo)
+        if args.action == 'list':
+            for (tool, uid), session in sorted(available.sessions.items()):
+                print(uid, tool, session.revision[:12], sep='\t')
         else:
             restore(remote, repo, scratch, args.session, available, args.as_copy)
 
