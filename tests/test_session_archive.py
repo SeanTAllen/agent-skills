@@ -138,6 +138,375 @@ class SessionArchiveTest(unittest.TestCase):
                                     'message': {'model': 'test-model'}}) + '\n')
         return path
 
+    def remote_git(self, *args, **kwargs):
+        return subprocess.check_output(['git', '--git-dir', self.remote, *args], **kwargs)
+
+    def saved_revision(self, directory):
+        names = self.remote_git('ls-tree', '--name-only', directory).decode().splitlines()
+        marker, = (name for name in names if name.startswith('.revision-'))
+        return marker.removeprefix('.revision-')
+
+    def revisions(self):
+        if not self.remote_git('branch', '--list', 'main'):
+            return {}
+        result = {}
+        for path in self.remote_git('ls-tree', '--name-only', '-rdz', 'main').split(b'\0'):
+            parts = path.decode().split('/')
+            if len(parts) == 3 and parts[0] == 'sessions':
+                result[tuple(parts[1:])] = self.saved_revision('main:' + path.decode())
+        return result
+
+    def fixture_commit(self, tree, *parents):
+        flags = [flag for parent in parents for flag in ('-p', parent)]
+        return self.remote_git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.org',
+                               'commit-tree', tree, *flags, '-m', 'Fixture').decode().strip()
+
+    def other_claude(self, uid=OTHER):
+        folder = Path.home() / '.claude/projects/-repo'
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / (uid + '.jsonl')
+        path.write_text(json.dumps({'sessionId': uid, 'type': 'assistant', 'cwd': '/repo', 'effort': 'high',
+                                    'message': {'model': 'other-model'}}) + '\n')
+        return path
+
+    def test_main_preserves_other_entries(self):
+        self.remote_git('symbolic-ref', 'HEAD', 'refs/heads/unused')
+        blob = self.remote_git('hash-object', '-w', '--stdin', input=b'keep').strip()
+        entry = b'100755 blob ' + blob + b'\tkeep\tme\0'
+        root = self.remote_git('mktree', '-z', input=entry).decode().strip()
+        base = self.fixture_commit(root)
+        self.remote_git('update-ref', 'refs/heads/main', base)
+        first = self.codex()
+        self.command('save', UID)
+        listed = self.command('list').strip()
+        receipt = self.receipt_text(self.a)
+        self.assertEqual(listed, f'{UID}\tcodex\t{receipt[:12]}')
+        self.assertEqual(self.revision('main^'), base)
+        for uid in (OTHER, CHILD):
+            self.other_claude(uid)
+            self.command('save', uid)
+        siblings = self.revisions()
+        sibling_tree = self.revision('main:sessions/claude')
+        self.assertIn(listed, self.command('list').splitlines())
+        self.assertEqual(siblings['codex', UID], receipt)
+        self.assertEqual(self.remote_git('for-each-ref', '--format=%(refname)', 'refs/heads'), b'refs/heads/main\n')
+        old = self.revision('main')
+        self.command('save', UID)
+        self.assertEqual(self.revision('main'), old)
+        original = first.read_bytes()
+        first.write_bytes(original + b'{"type":"event_msg","payload":{"turn":2}}\n')
+        self.command('save', UID)
+        self.assertEqual(self.revision('main^'), old)
+        self.assertEqual(self.revision('main:sessions/claude'), sibling_tree)
+        self.assertIn(entry, self.remote_git('ls-tree', '-z', 'main'))
+        for uid in (OTHER, CHILD):
+            self.assertEqual(self.saved_revision(f'main:sessions/claude/{uid}'), siblings['claude', uid])
+        self.assertNotIn(hashlib.sha256(original).hexdigest().encode(),
+                         self.remote_git('ls-tree', f'main:sessions/codex/{UID}'))
+        changed = self.revision('main')
+        self.command('save', UID)
+        self.assertEqual(self.revision('main'), changed)
+
+    def test_session_revision_when_content_returns(self):
+        path = self.codex()
+        original = path.read_bytes()
+        self.command('save', UID)
+        self.at(self.b)
+        self.command('restore', UID)
+        self.at(self.a)
+        for data in (original + b'{"type":"event_msg","payload":{"turn":2}}\n', original):
+            path.write_bytes(data)
+            self.command('save', UID)
+        self.assertNotEqual(self.receipt_text(self.a), self.receipt_text(self.b))
+        self.at(self.b)
+        local = self.b / path.relative_to(self.a)
+        local.write_bytes(original + b'{"type":"event_msg","payload":{"turn":3}}\n')
+        with self.assertRaisesRegex(native.ArchiveError, 'did not save or restore'):
+            self.command('save', UID)
+
+    def test_restore_fetches_only_selected_blobs(self):
+        first = self.claude()
+        self.command('save', UID)
+        other = self.other_claude()
+        self.command('save', OTHER)
+        directory = f'main:sessions/claude/{OTHER}/'
+        excluded = {self.revision(directory + name) for name in
+                    ('manifest.json', hashlib.sha256(other.read_bytes()).hexdigest())}
+        selected = {self.revision(f'main:sessions/claude/{UID}/' + name) for name in
+                    ('manifest.json', hashlib.sha256(first.read_bytes()).hexdigest())}
+        extract = archive.extract
+
+        def check_transfer(repo, *args, **kwargs):
+            listing = archive.git(repo, 'rev-list', '--objects', '--missing=print', '--no-object-names',
+                                  self.revision('main'))
+            missing = {line[1:] for line in listing.decode().splitlines() if line.startswith('?')}
+            self.assertTrue(excluded <= missing)
+            self.assertFalse(selected & missing)
+            return extract(repo, *args, **kwargs)
+
+        for protocol in ('0', '2'):
+            self.at(self.base / ('destination' + protocol))
+            with self.subTest(protocol=protocol), patch.object(archive, 'extract', check_transfer), \
+                    patch.object(archive, 'BATCH_SIZE', 1), \
+                    patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1', 'GIT_CONFIG_KEY_0': 'protocol.version',
+                                            'GIT_CONFIG_VALUE_0': protocol}):
+                self.command('restore', UID)
+                self.assertEqual((Path.home() / first.relative_to(self.a)).read_bytes(), first.read_bytes())
+
+    def before_push(self, action):
+        def inject(repo, *args, **kwargs):
+            if args[0] == 'push':
+                with patch.object(archive, 'git', ORIGINAL_GIT):
+                    action()
+            return ORIGINAL_GIT(repo, *args, **kwargs)
+        return patch.object(archive, 'git', side_effect=inject)
+
+    def test_racing_first_save_and_retry(self):
+        self.codex()
+        self.other_claude()
+        with self.before_push(lambda: self.command('save', OTHER)), self.assertRaises(
+                (subprocess.CalledProcessError, native.ArchiveError)):
+            self.command('save', UID)
+        self.assertEqual(list(self.revisions()), [('claude', OTHER)])
+        self.assertNotIn(UID.encode(), self.remote_git('show-ref'))
+        winner = self.revision('main')
+        self.command('save', UID)
+        self.assertEqual(self.revision('main^'), winner)
+        self.assertEqual(self.revision('refs/tags/session-archive-owner/' + UID), self.revision('main'))
+
+    def test_owner_claim_and_main_are_atomic(self):
+        self.codex()
+        self.other_claude()
+        self.command('save', OTHER)
+        head = self.revision('main')
+        tag = 'refs/tags/session-archive-owner/' + UID
+        with self.before_push(lambda: self.remote_git('update-ref', tag, head)), self.assertRaises(
+                (subprocess.CalledProcessError, native.ArchiveError)):
+            self.command('save', UID)
+        self.assertEqual(self.revision('main'), head)
+        self.assertEqual(self.revision(tag), head)
+
+    def test_save_does_not_recreate_deleted_main(self):
+        path = self.claude()
+        self.command('save', UID)
+        path.write_bytes(path.read_bytes() + b'{}\n')
+        with self.before_push(lambda: self.remote_git('update-ref', '-d', 'refs/heads/main')), self.assertRaises(
+                (subprocess.CalledProcessError, native.ArchiveError)):
+            self.command('save', UID)
+        self.assertFalse(self.remote_git('branch', '--list', 'main'))
+
+    def test_restore_checks_main_after_lock(self):
+        path = self.claude()
+        self.command('save', UID)
+        self.at(self.b)
+        lock = archive.profile_lock
+        def advance(home):
+            replacement = self.fixture_commit('main^{tree}', 'main')
+            self.remote_git('update-ref', 'refs/heads/main', replacement)
+            return lock(home)
+        with patch.object(archive, 'profile_lock', side_effect=advance), self.assertRaisesRegex(
+                native.ArchiveError, 'changed'):
+            self.command('restore', UID)
+        self.assertFalse((self.b / path.relative_to(self.a)).exists())
+
+    def test_save_rejects_id_owned_by_another_cli(self):
+        self.codex()
+        self.command('save', UID)
+        before = self.remote_git('show-ref')
+        self.at(self.b)
+        self.other_claude(UID)
+        with self.assertRaisesRegex(native.ArchiveError, 'another CLI'):
+            self.command('save', UID)
+        self.assertEqual(self.remote_git('show-ref'), before)
+
+    def test_conflicting_archive_paths(self):
+        self.codex()
+        self.command('save', UID)
+        base = self.revision('main')
+        data = self.revision(f'main:sessions/codex/{UID}')
+        blob = self.revision(f'main:sessions/codex/{UID}/manifest.json')
+        obstruction = archive.make_tree(self.remote, {b'sessions': b'100644 blob ' + blob.encode()})
+        duplicate = archive.replace_session(self.remote, base, 'claude', UID, data)
+        for tree in (obstruction, duplicate):
+            with self.subTest(tree=tree):
+                commit = self.fixture_commit(tree, base)
+                self.remote_git('update-ref', 'refs/heads/main', commit)
+                with self.assertRaises(native.ArchiveError):
+                    self.command('list')
+                with self.assertRaises(native.ArchiveError):
+                    self.command('save', UID)
+                self.assertEqual(self.revision('main'), commit)
+
+    def test_restore_checks_selected_manifest_and_chunks(self):
+        path = self.claude()
+        self.command('save', UID)
+        self.at(self.b)
+        base = self.revision('main')
+        original = self.revision(f'main:sessions/claude/{UID}')
+        chunk = hashlib.sha256(path.read_bytes()).hexdigest().encode()
+        for name, error in ((b'manifest.json', 'does not match'), (chunk, 'Corrupt archive chunk')):
+            with self.subTest(name=name):
+                files = dict(archive.entries(self.remote, original))
+                bad = b'{"format":1,"tool":"claude","id":"wrong"}'
+                files[name] = b'100644 blob ' + archive.put_object(self.remote, bad).encode()
+                revision = self.receipt_text(self.a)
+                del files[b'.revision-' + revision.encode()]
+                session = archive.session_tree(self.remote, files, revision)
+                tree = archive.replace_session(self.remote, base, 'claude', UID, session)
+                self.remote_git('update-ref', 'refs/heads/main', self.fixture_commit(tree, base))
+                with self.assertRaisesRegex(native.ArchiveError, error):
+                    self.command('restore', UID)
+                self.assertFalse((self.b / path.relative_to(self.a)).exists())
+                self.assertFalse(archive.receipt_path(str(self.remote), 'claude', UID).exists())
+
+    def test_competing_save_of_same_session(self):
+        path = self.codex()
+        self.command('save', UID)
+        self.at(self.b)
+        self.command('restore', UID)
+        local = self.b / path.relative_to(self.a)
+        local.write_bytes(local.read_bytes() + b'{"type":"event_msg","payload":{"turn":2}}\n')
+        self.at(self.a)
+        path.write_bytes(path.read_bytes() + b'{"type":"event_msg","payload":{"turn":3}}\n')
+
+        def other_save():
+            self.at(self.b)
+            try:
+                self.command('save', UID)
+            finally:
+                self.at(self.a)
+
+        with self.before_push(other_save), self.assertRaises((subprocess.CalledProcessError, native.ArchiveError)):
+            self.command('save', UID)
+        winner = self.receipt_text(self.b)
+        self.assertEqual(self.revisions()['codex', UID], winner)
+        with self.assertRaisesRegex(native.ArchiveError, 'did not save or restore'):
+            self.command('save', UID)
+        self.assertEqual(self.revisions()['codex', UID], winner)
+
+    def test_noop_save_rechecks_head_before_confirming_receipt(self):
+        path = self.codex()
+        self.command('save', UID)
+        held = self.receipt_text(self.a)
+        self.at(self.b)
+        self.command('restore', UID)
+        local = self.b / path.relative_to(self.a)
+        local.write_bytes(local.read_bytes() + b'{"type":"event_msg","payload":{"turn":2}}\n')
+        self.at(self.a)
+        capture = archive.stable_snapshot
+
+        def advance(*args):
+            tree = capture(*args)
+            self.at(self.b)
+            with patch.object(archive, 'stable_snapshot', capture):
+                self.command('save', UID)
+            self.at(self.a)
+            return tree
+
+        with patch.object(archive, 'stable_snapshot', advance), self.assertRaisesRegex(native.ArchiveError, 'changed'):
+            self.command('save', UID)
+        self.assertEqual(self.receipt_text(self.a), held)
+        self.assertNotEqual(self.revisions()['codex', UID], held)
+
+    def test_lineage_uses_captured_transcript(self):
+        path = self.claude()
+        side = path.with_suffix('') / 'tool-results/output'
+        side.parent.mkdir(parents=True)
+        side.write_bytes(b'only in archive')
+        self.command('save', UID)
+        before = self.revision('main')
+        self.forget_receipts()
+        side.unlink()
+        snapshot = archive.stable_snapshot
+
+        def append_after_capture(*args):
+            tree = snapshot(*args)
+            path.write_bytes(path.read_bytes() + b'{"turn":2}\n')
+            return tree
+
+        with patch.object(archive, 'stable_snapshot', append_after_capture), self.assertRaisesRegex(
+                native.ArchiveError, 'did not save or restore'):
+            self.command('save', UID)
+        self.assertEqual(self.revision('main'), before)
+
+    def test_receipt_from_before_move_to_main(self):
+        path = self.codex()
+        self.command('save', UID)
+        files = dict(archive.entries(self.remote, f'main:sessions/codex/{UID}'))
+        del files[b'.revision-' + self.receipt_text(self.a).encode()]
+        self.forget_receipts()
+        snapshot = archive.make_tree(self.remote, files)
+        revision = self.fixture_commit(snapshot)
+        marker = self.remote_git('hash-object', '-w', '--stdin', input=snapshot.encode()).strip()
+        files[b'.revision-' + revision.encode()] = b'100644 blob ' + marker
+        tree = archive.replace_session(self.remote, None, 'codex', UID, archive.make_tree(self.remote, files))
+        head = self.fixture_commit(tree, revision)
+        self.remote_git('update-ref', 'refs/heads/main', head)
+        # Reproduce the old receipt independently of the current client's path calculation.
+        home = str((self.a / '.codex').resolve())
+        key = hashlib.sha256(json.dumps([str(self.remote.resolve()), home, home], separators=(',', ':')).encode())
+        receipt = self.a / '.local/state/session-archive' / key.hexdigest() / 'codex' / UID
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        receipt.write_text(revision)
+        self.assertIn(revision[:12], self.command('list'))
+        self.at(self.b)
+        self.command('restore', UID)
+        self.assertEqual(self.receipt_text(self.b), revision)
+        self.command('save', UID)
+        self.assertEqual(self.revision('main'), head)
+        self.assertEqual(self.receipt_text(self.b), revision)
+        self.at(self.a)
+        path.write_bytes(path.read_bytes() + b'{"type":"event_msg","payload":{"turn":2}}\n')
+        self.command('save', UID)
+        self.assertNotEqual(self.receipt_text(self.a), revision)
+        self.at(self.b)
+        with self.assertRaisesRegex(native.ArchiveError, 'did not save or restore'):
+            self.command('save', UID)
+
+    def test_list_rejects_invalid_session_entries(self):
+        self.codex()
+        self.command('save', UID)
+        head = self.revision('main')
+        files = dict(archive.entries(self.remote, f'main:sessions/codex/{UID}'))
+        blob = files[b'manifest.json']
+        cases = [
+            ('missing marker', {k: v for k, v in files.items() if not k.startswith(b'.revision-')}),
+            ('missing manifest', {k: v for k, v in files.items() if k != b'manifest.json'}),
+            ('two markers', {**files, b'.revision-' + b'0' * 40: blob}),
+            ('unexpected file', {**files, b'notes': blob}),
+            ('unexpected directory', {**files, b'folder': b'040000 tree ' + archive.make_tree(self.remote, {}).encode()}),
+        ]
+        for case, invalid in cases:
+            with self.subTest(case=case):
+                tree = archive.replace_session(self.remote, head, 'codex', UID, archive.make_tree(self.remote, invalid))
+                self.remote_git('update-ref', 'refs/heads/main', self.fixture_commit(tree, head))
+                with self.assertRaises(native.ArchiveError):
+                    self.command('list')
+        tree = archive.replace_session(self.remote, None, 'other', UID, archive.make_tree(self.remote, files))
+        self.remote_git('update-ref', 'refs/heads/main', self.fixture_commit(tree, head))
+        with self.assertRaisesRegex(native.ArchiveError, 'Unknown CLI'):
+            self.command('list')
+
+    def test_direct_edit_does_not_reuse_receipt(self):
+        self.codex()
+        self.command('save', UID)
+        original = self.receipt_text(self.a)
+        files = dict(archive.entries(self.remote, f'main:sessions/codex/{UID}'))
+        manifest = self.archived_manifest(UID)
+        manifest['model'] = 'another-model'
+        files[b'manifest.json'] = b'100644 blob ' + archive.put_object(self.remote, archive.as_json(manifest)).encode()
+        tree = archive.replace_session(self.remote, 'main', 'codex', UID, archive.make_tree(self.remote, files))
+        edit = self.fixture_commit(tree, 'main')
+        self.remote_git('update-ref', 'refs/heads/main', edit)
+        with self.assertRaisesRegex(native.ArchiveError, 'revision'):
+            self.command('save', UID)
+        self.assertEqual(self.receipt_text(self.a), original)
+        self.assertEqual(self.revision('main'), edit)
+        self.at(self.b)
+        with self.assertRaisesRegex(native.ArchiveError, 'revision'):
+            self.command('restore', UID)
+        self.assertFalse(archive.receipt_path(str(self.remote), 'codex', UID).exists())
+
     def test_claude_roundtrip_and_stale_save(self):
         transcript = self.claude()
         side = transcript.parent / UID / 'tool-results' / 'output'
@@ -155,9 +524,9 @@ class SessionArchiveTest(unittest.TestCase):
             self.assertNotIn(b'a private credential', contents)
             self.assertNotIn(b'unrelated private data', contents)
             self.assertIn(side.read_bytes()[:64], contents)
-            first = archive.refs(str(self.remote))
+            first = self.revisions()
             self.command('save', UID)
-            self.assertEqual(archive.refs(str(self.remote)), first)
+            self.assertEqual(self.revisions(), first)
             self.at(self.b)
             output = self.command('restore', UID)
             self.assertIn(archive.shell_command(['claude', '--resume', UID, '--model', 'test-model',
@@ -170,7 +539,7 @@ class SessionArchiveTest(unittest.TestCase):
             with local.open('a') as stream:
                 stream.write('{}\n')
             self.command('save', UID)
-            new_refs = archive.refs(str(self.remote))
+            new_refs = self.revisions()
             self.assertNotEqual(new_refs, first)
             self.at(self.a)
             # After a save from inside the session, the CLI appends the save's tool result and the next
@@ -181,7 +550,7 @@ class SessionArchiveTest(unittest.TestCase):
             with self.assertRaisesRegex(native.ArchiveError, "did not save or restore.*Restore moves this machine's version of "
                                                              "the session to a backup"):
                 self.command('save', UID)
-            self.assertEqual(archive.refs(str(self.remote)), new_refs)
+            self.assertEqual(self.revisions(), new_refs)
             output = self.command('restore', UID)
             self.assertEqual(transcript.read_bytes(), local.read_bytes())
             self.assertEqual(self.receipt_text(self.a), new_refs['claude', UID])
@@ -196,7 +565,7 @@ class SessionArchiveTest(unittest.TestCase):
             with transcript.open('a') as stream:
                 stream.write('{"turn": "a"}\n')
             self.command('save', UID)
-            self.assertEqual(self.revision(f'refs/heads/sessions/claude/{UID}^'), new_refs['claude', UID])
+            self.assertEqual(self.saved_revision(f'main^:sessions/claude/{UID}'), new_refs['claude', UID])
 
     def test_restore_refuses_local_changes_after_revision(self):
         transcript = self.claude()
@@ -531,13 +900,13 @@ class SessionArchiveTest(unittest.TestCase):
         self.claude()
         write_receipt = archive.write_receipt
         def fail_final_write(path, revisions):
-            if len(revisions) == 1 and archive.refs(str(self.remote)):
+            if len(revisions) == 1 and self.revisions():
                 raise OSError('disk full')
             write_receipt(path, revisions)
         with patch.object(archive, 'write_receipt', side_effect=fail_final_write):
             with self.assertRaisesRegex(native.ArchiveError, 'Saved claude .* could not record this revision'):
                 self.command('save', UID)
-        self.assertIn(('claude', UID), archive.refs(str(self.remote)))
+        self.assertIn(('claude', UID), self.revisions())
 
     def test_missing_cli_is_not_reported_as_change(self):
         self.claude()
@@ -609,7 +978,7 @@ class SessionArchiveTest(unittest.TestCase):
         with patch.object(archive, 'write_receipt', side_effect=OSError('disk full')):
             with self.assertRaisesRegex(native.ArchiveError, 'could not record revision .*did not change the archive'):
                 self.command('save', UID)
-        self.assertEqual(archive.refs(str(self.remote)), {})
+        self.assertEqual(self.revisions(), {})
 
     def test_save_retries_when_codex_history_prefix_changes(self):
         root = self.a / '.codex/sessions/2026/12/01'
@@ -663,10 +1032,10 @@ class SessionArchiveTest(unittest.TestCase):
         side.parent.mkdir(parents=True)
         side.write_bytes(b'only in the first revision')
         self.command('save', UID)
-        ref = f'refs/heads/sessions/claude/{UID}'
+        ref = 'refs/heads/main'
         prior = self.revision(ref)
-        prior_manifest = self.revision(f'{ref}:manifest.json')
-        prior_side = self.revision(f"{ref}:{hashlib.sha256(b'only in the first revision').hexdigest()}")
+        prior_manifest = self.revision(f'{ref}:sessions/claude/{UID}/manifest.json')
+        prior_side = self.revision(f"{ref}:sessions/claude/{UID}/{hashlib.sha256(b'only in the first revision').hexdigest()}")
         side.write_bytes(b'only in the second revision')
         with transcript.open('a') as stream:
             stream.write('{"turn": 2}\n')
@@ -777,7 +1146,7 @@ class SessionArchiveTest(unittest.TestCase):
         local = self.diverged_codex()
         with self.assertRaisesRegex(native.ArchiveError, f'run save {UID} --as-copy'):
             self.command('save', UID)
-        refs = archive.refs(str(self.remote))
+        refs = self.revisions()
         before = {path: path.read_bytes() for path in (self.b / '.codex').rglob('*') if path.is_file()
                   and 'sqlite' not in path.name}
         receipt = self.receipt_text(self.b)
@@ -801,7 +1170,7 @@ class SessionArchiveTest(unittest.TestCase):
         self.assertIn('looks like the original. Tell the two apart by their IDs.', output)
         self.assertLess(output.index('Saved codex'), output.index('Start the copy the first time'))
         # The original's archive entry, receipt and local files do not change.
-        after = archive.refs(str(self.remote))
+        after = self.revisions()
         self.assertEqual(after[('codex', UID)], refs[('codex', UID)])
         self.assertEqual(self.receipt_text(self.b), receipt)
         for path, data in before.items():
@@ -829,13 +1198,13 @@ class SessionArchiveTest(unittest.TestCase):
         new_id = self.copy_id(output)
         manifest = self.archived_manifest(new_id)
         self.assertEqual((manifest['model'], manifest['effort']), ('other-model', 'low'))
-        self.assertNotIn(('codex', UID), archive.refs(str(self.remote)))
+        self.assertNotIn(('codex', UID), self.revisions())
 
     def test_save_as_copy_refuses_other_clis(self):
         self.claude()
         with self.assertRaisesRegex(native.ArchiveError, '--as-copy supports only Codex sessions'):
             self.command('save', UID, '--as-copy')
-        self.assertEqual(archive.refs(str(self.remote)), {})
+        self.assertEqual(self.revisions(), {})
 
     def test_save_as_copy_of_sub_agent_names_save_of_its_main_session(self):
         self.codex_family()
@@ -843,7 +1212,7 @@ class SessionArchiveTest(unittest.TestCase):
                                     f'If {UID} is on this machine, run save {UID} --as-copy') as raised:
             self.command('save', CHILD, '--as-copy')
         self.assertNotIn('restore', str(raised.exception).lower())
-        self.assertEqual(archive.refs(str(self.remote)), {})
+        self.assertEqual(self.revisions(), {})
 
     def test_save_as_copy_inside_a_copy_refuses_the_original(self):
         self.codex_family()
@@ -937,7 +1306,7 @@ class SessionArchiveTest(unittest.TestCase):
         unsaved = re.search(r'Run save ([0-9a-f-]{36})', str(error))[1]
         for path in list((self.a / '.codex').rglob(f'rollout-*{unsaved}.jsonl')):
             path.unlink()
-        self.assertIn(('codex', self.copy_id(self.command('save', UID, '--as-copy'))), archive.refs(str(self.remote)))
+        self.assertIn(('codex', self.copy_id(self.command('save', UID, '--as-copy'))), self.revisions())
 
     def test_failed_record_write_still_reports_the_installed_copy(self):
         self.codex_family()
@@ -1066,13 +1435,13 @@ class SessionArchiveTest(unittest.TestCase):
     def test_save_as_copy_that_fails_to_install_pushes_nothing(self):
         folder, _ = self.codex_family()
         self.command('save', UID)
-        refs = archive.refs(str(self.remote))
+        refs = self.revisions()
         receipt = self.receipt_text(self.a)
         before = sorted(path.name for path in folder.iterdir())
         with patch.object(archive, 'publish', side_effect=OSError('disk full')):
             with self.assertRaises(OSError):
                 self.command('save', UID, '--as-copy')
-        self.assertEqual(archive.refs(str(self.remote)), refs)
+        self.assertEqual(self.revisions(), refs)
         self.assertEqual(self.receipt_text(self.a), receipt)
         self.assertEqual(sorted(path.name for path in folder.iterdir()), before)
         self.assertEqual(list(archive.copy_markers('codex').glob('*.copy-of')), [])
@@ -1081,7 +1450,7 @@ class SessionArchiveTest(unittest.TestCase):
                                         'install anything') as raised:
                 self.command('save', UID, '--as-copy')
         self.assertNotIn('Restore', str(raised.exception))
-        self.assertEqual(archive.refs(str(self.remote)), refs)
+        self.assertEqual(self.revisions(), refs)
 
     def test_save_as_copy_install_conflict_does_not_say_restore(self):
         self.codex_family()
@@ -1208,7 +1577,7 @@ class SessionArchiveTest(unittest.TestCase):
             self.assertEqual(sorted(db.execute('select * from thread_spawn_edges')),
                              sorted([(UID, CHILD), (new_id, child_id)]))
         self.command('save', new_id)
-        self.assertIn(('codex', new_id), archive.refs(str(self.remote)))
+        self.assertIn(('codex', new_id), self.revisions())
 
     def test_restore_as_copy_names_copy_before_install_fails(self):
         self.codex_family()
@@ -1296,7 +1665,7 @@ class SessionArchiveTest(unittest.TestCase):
         with self.assertRaisesRegex(native.ArchiveError, f'comes from a copy of a session that includes {CHILD}. To save this session, run save {new_id}'):
             self.command('save', CHILD)
         self.command('save', new_id)
-        self.assertIn(('codex', new_id), archive.refs(str(self.remote)))
+        self.assertIn(('codex', new_id), self.revisions())
         second_output = self.command('restore', new_id, '--as-copy')
         self.assertNotIn('records as coming from', second_output)
         second = self.copy_id(second_output)
@@ -1381,7 +1750,7 @@ class SessionArchiveTest(unittest.TestCase):
 
     def archived_manifest(self, uid):
         return json.loads(subprocess.check_output(['git', '--git-dir', self.remote, 'show',
-                                                   f'refs/heads/sessions/codex/{uid}:manifest.json']))
+                                                   f'main:sessions/codex/{uid}/manifest.json']))
 
     def saved_copy(self):
         # A copy of the UID family, saved from this machine. Returns the copy's ID and its copied sub-agent.
@@ -1922,9 +2291,9 @@ class SessionArchiveTest(unittest.TestCase):
                 manifest = dict(base, tool=tool, copied_from=link)
                 with patch.object(archive, 'blob', return_value=json.dumps(manifest).encode()):
                     with self.assertRaisesRegex(native.ArchiveError, 'Invalid copy link in the archive manifest'):
-                        archive.read_manifest(None, tool, UID)
+                        archive.read_manifest(None, tool, UID, 'tree')
         with patch.object(archive, 'blob', return_value=json.dumps(dict(base, copied_from=[OTHER])).encode()):
-            self.assertEqual(archive.read_manifest(None, 'codex', UID)[0]['copied_from'], [OTHER])
+            self.assertEqual(archive.read_manifest(None, 'codex', UID, 'tree')[0]['copied_from'], [OTHER])
 
     def test_save_ignores_copy_marker_without_a_full_uuid(self):
         self.codex_family()
@@ -2817,16 +3186,16 @@ class SessionArchiveTest(unittest.TestCase):
         git = archive.git
         attempts = []
         def fetch_under_lock(path, *args, **kwargs):
-            if args[0] == 'fetch':
+            if args[0] == 'fetch' and '--depth=1' not in args:
                 try:
                     with archive.profile_lock(self.b / '.claude'):
                         attempts.append('acquired')
                 except native.ArchiveError:
                     attempts.append('refused')
             return git(path, *args, **kwargs)
-        with patch.object(archive, 'git', side_effect=fetch_under_lock):
+        with patch.object(archive, 'git', side_effect=fetch_under_lock), patch.object(archive, 'BATCH_SIZE', 1):
             self.command('restore', UID)
-        self.assertEqual(attempts, ['refused'])
+        self.assertEqual(attempts, ['refused', 'refused'])
 
     def test_read_record_retry_and_unreadable_files(self):
         record = self.a / 'record.json'
@@ -2870,11 +3239,14 @@ class SessionArchiveTest(unittest.TestCase):
         with self.push_then_disconnect():
             with self.assertRaises(subprocess.CalledProcessError):
                 self.command('save', UID)
-        landed = self.revision(f'refs/heads/sessions/codex/{UID}')
+        landed = self.saved_revision(f'main:sessions/codex/{UID}')
+        self.other_claude()
+        self.command('save', OTHER)
+        self.assertIn(landed, self.receipt_text(self.a))
         with transcript.open('a') as stream:
             stream.write(json.dumps({'type': 'event_msg', 'payload': {'turn': 1}}) + '\n')
         self.command('save', UID)
-        self.assertEqual(self.revision(f'refs/heads/sessions/codex/{UID}^'), landed)
+        self.assertEqual(self.saved_revision(f'main^:sessions/codex/{UID}'), landed)
 
     def test_failed_move_aside_returns_local_version(self):
         transcript = self.claude()
@@ -2910,7 +3282,7 @@ class SessionArchiveTest(unittest.TestCase):
         with patch.object(native, 'discover', side_effect=vanish_during_first_check), \
                 patch.object(archive, 'snapshot', wraps=archive.snapshot) as snapshot:
             self.command('save', UID)
-        self.assertIn(('claude', UID), archive.refs(str(self.remote)))
+        self.assertIn(('claude', UID), self.revisions())
         self.assertEqual(snapshot.call_count, 2)
 
     def test_file_gone_while_listing_is_retried(self):
@@ -2925,7 +3297,7 @@ class SessionArchiveTest(unittest.TestCase):
         with patch.object(native, 'discover', side_effect=vanish_while_listing), \
                 patch.object(archive, 'snapshot', wraps=archive.snapshot) as snapshot:
             self.command('save', UID)
-        self.assertIn(('claude', UID), archive.refs(str(self.remote)))
+        self.assertIn(('claude', UID), self.revisions())
         self.assertEqual(snapshot.call_count, 2)
 
     def test_missing_program_while_listing_is_not_retried(self):
@@ -3060,9 +3432,9 @@ class SessionArchiveTest(unittest.TestCase):
                 side.parent.mkdir(parents=True)
                 side.write_bytes(b'side ' + version.encode())
                 self.command('save', UID)
-                ref = f'refs/heads/sessions/claude/{UID}'
+                ref = 'refs/heads/main'
                 first = self.revision(ref)
-                prior_side = self.revision(f"{ref}:{hashlib.sha256(b'side ' + version.encode()).hexdigest()}")
+                prior_side = self.revision(f"{ref}:sessions/claude/{UID}/{hashlib.sha256(b'side ' + version.encode()).hexdigest()}")
                 side.write_bytes(b'changed side ' + version.encode())
                 with transcript.open('a') as stream:
                     stream.write('{"turn": "newer"}\n')
@@ -3204,16 +3576,19 @@ class SessionArchiveTest(unittest.TestCase):
         with self.push_then_disconnect():
             with self.assertRaises(subprocess.CalledProcessError):
                 self.command('save', UID)
-        landed = self.revision(f'refs/heads/sessions/codex/{UID}')
+        landed = self.saved_revision(f'main:sessions/codex/{UID}')
+        self.other_claude()
+        self.command('save', OTHER)
+        self.assertIn(landed, self.receipt_text(self.a))
         with transcript.open('a') as stream:
             stream.write(json.dumps({'type': 'event_msg', 'payload': {'turn': 2}}) + '\n')
         self.command('save', UID)
-        self.assertEqual(self.revision(f'refs/heads/sessions/codex/{UID}^'), landed)
+        self.assertEqual(self.saved_revision(f'main^:sessions/codex/{UID}'), landed)
 
     def test_save_after_push_failed(self):
         transcript = self.claude()
         self.command('save', UID)
-        first = self.revision(f'refs/heads/sessions/claude/{UID}')
+        first = self.saved_revision(f'main:sessions/claude/{UID}')
         git = archive.git
         def refuse_push(path, *args, **kwargs):
             if args[0] == 'push':
@@ -3225,7 +3600,7 @@ class SessionArchiveTest(unittest.TestCase):
         with patch.object(archive, 'git', side_effect=refuse_push):
             with self.assertRaises(subprocess.CalledProcessError):
                 self.command('save', UID)
-        self.assertEqual(self.revision(f'refs/heads/sessions/claude/{UID}'), first)
+        self.assertEqual(self.saved_revision(f'main:sessions/claude/{UID}'), first)
         lines = self.receipt_text(self.a).split('\n')
         self.assertEqual(len(lines), 2)
         self.assertIn(first, lines)
@@ -3239,8 +3614,8 @@ class SessionArchiveTest(unittest.TestCase):
         with transcript.open('a') as stream:
             stream.write('{"turn": 2}\n')
         self.command('save', UID)
-        self.assertEqual(self.revision(f'refs/heads/sessions/claude/{UID}^'), first)
-        head = self.revision(f'refs/heads/sessions/claude/{UID}')
+        self.assertEqual(self.saved_revision(f'main^:sessions/claude/{UID}'), first)
+        head = self.saved_revision(f'main:sessions/claude/{UID}')
         self.assertEqual(self.receipt_text(self.a), head)
         receipt, = (self.a / '.local/state/session-archive').rglob(UID)
         receipt.write_text(f'{first}\n{head}')
@@ -3345,7 +3720,7 @@ class SessionArchiveTest(unittest.TestCase):
                     self.command('save', UID)
             self.assertEqual(copy.call_count, 3)
             self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.25, 0.75])
-        self.assertFalse(archive.refs(str(self.remote)))
+        self.assertFalse(self.revisions())
         other = self.a / '.gemini/antigravity-cli/conversations' / (UID + '.db')
         other.parent.mkdir(parents=True)
         other.touch()
@@ -3401,7 +3776,7 @@ class SessionArchiveTest(unittest.TestCase):
         with patch.object(archive, 'MANIFEST_LIMIT', 32):
             with self.assertRaisesRegex(native.ArchiveError, 'manifest size'):
                 self.command('save', UID)
-        self.assertEqual(archive.refs(str(self.remote)), {})
+        self.assertEqual(self.revisions(), {})
 
     def test_quoted_command_and_new_efforts(self):
         for effort in ('max', 'ultra'):
