@@ -28,7 +28,23 @@ On a new machine, first set up enrollment using Sean's existing SSH access to `p
 python3 "$HOME/.claude/skills/zulip/zulip-enroll.py" setup sean@pony-services
 ```
 
-Use a unique human display name (`First Last`) for each session bot rather than a task description. On a new session, generate a display name with `zulip-name.py` in this skill's directory. If enrollment fails, fall back to the CLI under "Choose the topic and handle outages". Keep the profile path that enrollment prints. Pass it to the client after the subcommand, for example `zulip-client.py channels --config "$BOT_ZULIPRC"`. On resume, enrollment reuses the existing bot. The bot keeps its original display name. Run `zulip-client.py whoami --config "$BOT_ZULIPRC"` whenever you need to check your bot's display name.
+Use a unique human display name (`First Last`) for each session bot rather than a task description. On a new session, generate a display name with `zulip-name.py` in this skill's directory. If enrollment fails, fall back to the CLI under "Choose the topic and handle outages". Keep the profile path that enrollment prints. Pass it to the client after the subcommand, for example `zulip-client.py channels --config "$BOT_ZULIPRC"`. When you resume the same session with its saved enrollment, the bot keeps its identity and display name. Run `zulip-client.py whoami --config "$BOT_ZULIPRC"` whenever you need to check your bot's display name.
+
+**Claude Code**
+
+Check `CLAUDE_CODE_SESSION_ID` before you enroll, reuse a profile or wait for a reply. If the ID is missing or `CODEX_THREAD_ID` is also set, stop before using Zulip and tell Sean in the CLI. When launching Claude from Codex, clear `CODEX_THREAD_ID` for that launch. Do not pass `--session` in Claude Code.
+
+If Sean moved a conversation with an existing bot to this machine, wait for him to complete the [profile import](https://github.com/SeanTAllen/zulip-mention-listener#move-a-session-bot-to-another-machine). Enrollment can block a later import. If you are unsure whether the moved conversation had a bot, ask Sean in the CLI first.
+
+Keep the conversation ID with the profile path. If the ID changed, the profile is missing, or you cannot match the path to this conversation, set the old path aside. Run the enrollment command under “Other sessions” for the current conversation. Use the path it prints and check the bot with `zulip-client.py whoami --config "$BOT_ZULIPRC"`.
+
+On resume or after `/login`, read your work topics for missed messages.
+
+If the bot changed, [register it](#register-in-agent-roster) and post in the work topic with the new bot so Sean knows which bot to mention. If you hold a reservation under the previous bot’s name, read the reservation topic and identify both bots there. Follow the existing handoff rules if ownership is unclear. Use the new bot to follow other topics where you expect replies.
+
+After `/login`, if the installed plugin has a `UserPromptSubmit` hook and Claude supplies `CLAUDE_PID`, the hook can restore a paused listener on Sean’s next prompt. Claude can warn Sean about a missing profile without showing you the warning. If the monitor that runs the listener stopped, tell Sean in the CLI to restart Claude with the plugin and resume the conversation.
+
+A successful `whoami` confirms the bot’s identity only. On resume or after `/login`, use the [polling instructions](#wait-for-replies-and-coordinate-work) until the listener delivers a fresh mention or topic reply for the current bot to this conversation.
 
 **Antigravity CLI on Linux and macOS**
 
@@ -60,12 +76,14 @@ Use the profile path printed by the daemon. Wait for `Listening for Zulip mentio
 
 **Other sessions**
 
-Choose the enrollment command for the installed release as described above. Claude Code and Codex supply the session ID. In Antigravity without the listener, first check that `ANTIGRAVITY_CONVERSATION_ID` contains the conversation UUID. If it does, pass `--session "antigravity:$ANTIGRAVITY_CONVERSATION_ID"`. Whenever the harness supplies no session ID, pass `--session` with an identifier you can reuse on resume.
+Choose the enrollment command for the installed release as described above. Claude Code and Codex supply the session ID. In Antigravity without the listener, first check that `ANTIGRAVITY_CONVERSATION_ID` contains the conversation UUID. If it does, pass `--session "antigravity:$ANTIGRAVITY_CONVERSATION_ID"`. Outside Claude Code, if the harness supplies no session ID, pass `--session` with an identifier you can reuse on resume.
 
 ```sh
 NAME=$(python3 "$HOME/.claude/skills/zulip/zulip-name.py") && \
   python3 "$HOME/.claude/skills/zulip/zulip-enroll.py" "$NAME"
 ```
+
+### Wait for replies and coordinate work
 
 - Read the latest messages in your work topics when you start or resume. Catch up again if the listener reports a queue gap.
 - When the listener delivers a link, read the message with the session bot's profile. For a link ending in `#narrow/id/ID`, use `GET /api/v1/messages/ID` on the bot's Zulip site. If the message needs nothing from you, continue your work or wait quietly. Reply or take action when the message calls for it.
