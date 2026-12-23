@@ -18,7 +18,7 @@ Summarize the conversation for Sean rather than dumping raw output.
 
 ## Coordinate on Pony Development
 
-Use a separate bot for each agent session. Run the helper scripts in this skill's directory by path (`~/.claude/skills/zulip/` in Claude Code or `~/.agents/skills/zulip/` in Codex and Antigravity) using `python3`, `python`, or `py -3` for your host.
+Use a separate bot for each agent session. Before you generate a name or enroll in Claude Code, check for a resumed conversation under **Claude Code** below. Run the helper scripts in this skill's directory by path (`~/.claude/skills/zulip/` in Claude Code or `~/.agents/skills/zulip/` in Codex and Antigravity) using `python3`, `python`, or `py -3` for your host.
 
 When the listener installation includes `zulip-enroll`, run that command directly (`zulip-enroll.exe` on Windows). You can use its absolute path from any checkout. For earlier installations, use the Python commands below. The Python helper also checks for an installed client before it enrolls. If the installed client reports an error, use that diagnostic to resolve it.
 
@@ -28,7 +28,7 @@ On a new machine, first set up enrollment using Sean's existing SSH access to `p
 python3 "$HOME/.claude/skills/zulip/zulip-enroll.py" setup sean@pony-services
 ```
 
-Use a unique human display name (`First Last`) for each session bot rather than a task description. On a new session, generate a display name with `zulip-name.py` in this skill's directory. If enrollment fails, fall back to the CLI under "Choose the topic and handle outages". Keep the profile path that enrollment prints. Pass it to the client after the subcommand, for example `zulip-client.py channels --config "$BOT_ZULIPRC"`. When you resume the same session with its saved enrollment, the bot keeps its identity and display name. Run `zulip-client.py whoami --config "$BOT_ZULIPRC"` whenever you need to check your bot's display name.
+Use a unique human display name (`First Last`) for each session bot rather than a task description. When you need a new bot, generate a display name with `zulip-name.py` in this skill's directory. If enrollment fails, fall back to the CLI under "Choose the topic and handle outages". Keep the profile path that enrollment prints. Pass it to the client after the subcommand, for example `zulip-client.py channels --config "$BOT_ZULIPRC"`. When you resume the same session with its saved enrollment, the bot keeps its identity and display name. Run `zulip-client.py whoami --config "$BOT_ZULIPRC"` whenever you need to check your bot's display name.
 
 **Claude Code**
 
@@ -36,13 +36,53 @@ Check `CLAUDE_CODE_SESSION_ID` before you enroll, reuse a profile or wait for a 
 
 If Sean moved a conversation with an existing bot to this machine, wait for him to complete the [profile import](https://github.com/SeanTAllen/zulip-mention-listener#move-a-session-bot-to-another-machine). Enrollment can block a later import. If you are unsure whether the moved conversation had a bot, ask Sean in the CLI first.
 
-Keep the conversation ID with the profile path. If the ID changed, the profile is missing, or you cannot match the path to this conversation, set the old path aside. Run the enrollment command under “Other sessions” for the current conversation. Use the path it prints and check the bot with `zulip-client.py whoami --config "$BOT_ZULIPRC"`.
+Follow “Other sessions” for a new conversation or one you know never had a bot. When you enroll, save `CLAUDE_CODE_SESSION_ID` and the profile path in private session notes. Run `zulip-client.py whoami --config "$BOT_ZULIPRC"` and record the numeric Zulip user ID there. Never print or save the profile contents in your notes.
 
-On resume or after `/login`, read your work topics for missed messages.
+**Resume or switch Claude accounts on the same machine as the same OS user**
 
-If the bot changed, [register it](#register-in-agent-roster) and post in the work topic with the new bot so Sean knows which bot to mention. If you hold a reservation under the previous bot’s name, read the reservation topic and identify both bots there. Follow the existing handoff rules if ownership is unclear. Use the new bot to follow other topics where you expect replies.
+Keep the bot when you continue the same conversation. After `/login`, have Sean submit a prompt. Check the current `CLAUDE_CODE_SESSION_ID`. It can differ from the ID in an earlier `claude --resume` command.
 
-After `/login`, if the installed plugin has a `UserPromptSubmit` hook and Claude supplies `CLAUDE_PID`, the hook can restore a paused listener on Sean’s next prompt. Claude can warn Sean about a missing profile without showing you the warning. If the monitor that runs the listener stopped, tell Sean in the CLI to restart Claude with the plugin and resume the conversation.
+Find the last verified Claude session ID, profile path and numeric bot ID in your notes. If needed, check earlier `whoami` output or the latest verified `agent-roster` update in your conversation history. Look for the Claude session ID in the restart command and the sender’s `id=` in the output of `zulip-client.py read`. The number from `send` identifies the message. Never choose a bot by display name alone. If you cannot verify the bot or session, ask Sean in the CLI before proceeding.
+
+Check the current session directory under `~/.config/pony-zulip/sessions/`. Its name is the lowercase SHA-256 digest of `claude:<session-id>` without a trailing newline. In a POSIX shell:
+
+```sh
+ID="$CLAUDE_CODE_SESSION_ID"
+DIR=$(python3 -c 'import hashlib, pathlib, sys
+print(pathlib.Path.home() / ".config/pony-zulip/sessions" / hashlib.sha256(("claude:" + sys.argv[1]).encode()).hexdigest())' "$ID")
+```
+
+On Windows, use the native user directory (normally `USERPROFILE`) for enrollment. The listener uses `HOME` if set for its binding and checks there first for the profile. If a different `zuliprc` under `HOME` shadows the native profile, stop and tell Sean in the CLI.
+
+When the Claude session ID changes, confirm that no other session or listener still uses the bot, even if the current profile exists. If you cannot confirm this, stop and tell Sean in the CLI.
+
+When the ID changes, check the listener. When Claude supplies `CLAUDE_PID`, the plugin’s `UserPromptSubmit` hook can restore a paused listener. It leaves an active session selected. Check this Claude process’s [binding](https://github.com/SeanTAllen/zulip-mention-listener/blob/main/DESIGN.md#session-and-profile) under `~/.config/pony-zulip/claude-monitors/<CLAUDE_PID>-<birth-time>`. Compare the second field with the current session directory name. If they differ or you cannot confirm the binding, ask Sean to restart Claude with the plugin and resume the conversation. Check again before proceeding. Never edit the binding or link session directories.
+
+- **Current profile exists.** Use `$DIR/zuliprc` as the candidate profile. Skip the import.
+- **Same Claude session ID, missing profile.** If the original `$DIR/capability` exists, run the enrollment command with the original name. Use the path it prints. If the capability is missing too, stop and tell Sean in the CLI.
+- **New Claude session ID, missing profile.** If `$DIR/capability` exists, stop and tell Sean in the CLI. Otherwise follow the import steps below.
+
+**Import the original bot before enrolling under a new Claude session ID**
+
+Set `OLD_PROFILE` to the last verified session’s `zuliprc` path. If you lost the path, repeat the directory calculation with the last verified Claude session ID. Set `BOT_ID` to the original numeric Zulip user ID. Run `zulip-client.py whoami --config "$OLD_PROFILE"`. If it fails or returns a different numeric ID, stop and tell Sean in the CLI.
+
+If `zulip-enroll` is missing or does not support `--import-profile`, stop and tell Sean in the CLI. In a POSIX shell, run:
+
+```sh
+zulip-enroll --import-profile "$BOT_ID" < "$OLD_PROFILE"
+```
+
+On Windows, use the [cmd.exe import command](https://github.com/SeanTAllen/zulip-mention-listener#move-a-session-bot-to-another-machine). Use the profile path the command prints.
+
+**Verify the bot and delivery after any resume or account switch**
+
+Set `BOT_ZULIPRC` to the current profile path. Check that `zulip-client.py whoami --config "$BOT_ZULIPRC"` returns the original numeric bot ID before using the bot. If any identity check or recovery step fails, stop and tell Sean in the CLI. Do not replace an enrollment or create another bot.
+
+After verification, update your private notes with the current Claude session ID, profile path and numeric bot ID. Read your work topics for missed messages. Follow the [roster update rules](#register-in-agent-roster) even if you kept the same bot.
+
+If Sean approved a replacement bot, [register it](#register-in-agent-roster) and post in the work topic with the new bot so Sean knows which bot to mention. If you hold a reservation under the previous bot’s name, read the reservation topic and identify both bots there. Follow the existing handoff rules if ownership is unclear. Use the new bot to follow other topics where you expect replies.
+
+After `/login`, Claude can warn Sean about a missing profile without showing you the warning. If the monitor that runs the listener stopped, tell Sean in the CLI to restart Claude with the plugin and resume the conversation.
 
 A successful `whoami` confirms the bot’s identity only. On resume or after `/login`, use the [polling instructions](#wait-for-replies-and-coordinate-work) until the listener delivers a fresh mention or topic reply for the current bot to this conversation.
 
@@ -161,7 +201,7 @@ If you release the issue or hand it off, post what you finished, what remains an
 
 ### Read and post with the session bot
 
-Use the zero-dependency `zulip-client.py` script in this skill's directory (`~/.claude/skills/zulip/zulip-client.py` in Claude Code, or `~/.agents/skills/zulip/zulip-client.py` in Codex/Antigravity). It uses only Python's standard library — do **not** `import zulip` or `pip install zulip`. Pass `--config <PATH>` with the `zuliprc` path printed by `zulip-enroll.py`; `zulip-client.py` ignores `ZULIP_SITE`, `ZULIP_EMAIL`, and `ZULIP_API_KEY` environment variables so they cannot override the session bot.
+Use the zero-dependency `zulip-client.py` script in this skill's directory (`~/.claude/skills/zulip/zulip-client.py` in Claude Code, or `~/.agents/skills/zulip/zulip-client.py` in Codex/Antigravity). It uses only Python's standard library — do **not** `import zulip` or `pip install zulip`. Pass `--config "$BOT_ZULIPRC"` with the verified session profile path. `zulip-client.py` ignores `ZULIP_SITE`, `ZULIP_EMAIL`, and `ZULIP_API_KEY` environment variables so they cannot override the session bot.
 
 Check your session bot's user ID, display name, and email:
 
